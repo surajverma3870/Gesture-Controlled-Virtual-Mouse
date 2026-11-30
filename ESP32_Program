@@ -1,0 +1,249 @@
+#include <Wire.h>
+#include <BleMouse.h>
+#include <Preferences.h>
+
+Preferences preferences;
+BleMouse* bleMouse; // Pointer so we can load the name from memory before starting
+
+const int LEFT_CLICK_PIN = 25;   
+const int RIGHT_CLICK_PIN = 26;  
+const int SCROLL_MOD_PIN = 27;   
+const int MPU_ADDR = 0x68; 
+
+// --- DYNAMIC SETTINGS (Can be changed via Serial) ---
+float sensitivity = 0.4;
+float deadzone = 1.5;
+bool invertX = false;
+bool invertY = false;
+String deviceName = "ESP32 Gesture Mouse";
+const float SPEED_LIMIT = 150.0; // Hardcoded safety limit
+const float SMOOTHING = 0.4;     // Hardcoded glide filter
+
+// System Variables
+float gyroX_offset = 0;
+float gyroZ_offset = 0;
+float smoothedX = 0;
+float smoothedY = 0;
+bool printRaw = false;
+
+// Debounce Tracking
+unsigned long lastLeftTime = 0, lastRightTime = 0, lastScrollTime = 0;
+bool lastLeftState = HIGH, lastRightState = HIGH, lastScrollState = HIGH;
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Load saved settings from Flash Memory
+  loadSettings();
+
+  Wire.begin(); 
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);  Wire.write(0x00);  
+  Wire.endTransmission(true);
+
+  // 42Hz Hardware Filter
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1A);  Wire.write(0x03);  
+  Wire.endTransmission(true);
+
+  pinMode(LEFT_CLICK_PIN, INPUT_PULLUP);
+  pinMode(RIGHT_CLICK_PIN, INPUT_PULLUP);
+  pinMode(SCROLL_MOD_PIN, INPUT_PULLUP);
+
+  calibrateGyro();
+
+  // Initialize Bluetooth with the loaded name
+  bleMouse = new BleMouse(deviceName.c_str(), "Espressif", 100);
+  bleMouse->begin();
+  
+  Serial.println("System Ready. Type HELP for commands.");
+}
+
+void loop() {
+  handleSerialCommands();
+
+  // --- GYRO EXTRACTION ---
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x43); 
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU_ADDR, 6, 1); 
+  
+  int16_t rawGyroX = (Wire.read() << 8 | Wire.read());
+  int16_t rawGyroY = (Wire.read() << 8 | Wire.read()); 
+  int16_t rawGyroZ = (Wire.read() << 8 | Wire.read());
+
+  float rotX = (rawGyroX / 131.0) - gyroX_offset; // Pitch
+  float rotZ = (rawGyroZ / 131.0) - gyroZ_offset; // Yaw
+
+  if (printRaw) {
+    Serial.print("Pitch(Y): "); Serial.print(rotX);
+    Serial.print(" | Yaw(X): "); Serial.println(rotZ);
+  }
+
+  if (bleMouse->isConnected()) {
+    
+    // --- DEBOUNCED CLICKS ---
+    bool currentLeft = digitalRead(LEFT_CLICK_PIN);
+    if (currentLeft != lastLeftState && millis() - lastLeftTime > 20) {
+      if (currentLeft == LOW) bleMouse->press(MOUSE_LEFT);
+      else bleMouse->release(MOUSE_LEFT);
+      lastLeftTime = millis();
+      lastLeftState = currentLeft;
+    }
+
+    bool currentRight = digitalRead(RIGHT_CLICK_PIN);
+    if (currentRight != lastRightState && millis() - lastRightTime > 20) {
+      if (currentRight == LOW) bleMouse->press(MOUSE_RIGHT);
+      else bleMouse->release(MOUSE_RIGHT);
+      lastRightTime = millis();
+      lastRightState = currentRight;
+    }
+
+    bool currentScroll = digitalRead(SCROLL_MOD_PIN);
+    if (currentScroll != lastScrollState && millis() - lastScrollTime > 20) {
+      lastScrollTime = millis();
+      lastScrollState = currentScroll;
+    }
+
+    // --- MOVEMENT MATH ---
+    float targetX = 0;
+    float targetY = 0;
+    int scrollAmount = 0;
+
+    if (abs(rotX) > SPEED_LIMIT || abs(rotZ) > SPEED_LIMIT) {
+      targetX = 0; targetY = 0; // Speed Limit freeze
+    } else {
+      if (currentScroll == LOW) {
+        if (abs(rotX) > deadzone) scrollAmount = rotX * -(sensitivity * 0.5); 
+        if (scrollAmount != 0) bleMouse->move(0, 0, scrollAmount);
+      } else {
+        if (abs(rotZ) > deadzone) targetX = rotZ * -sensitivity; 
+        if (abs(rotX) > deadzone) targetY = rotX * sensitivity; 
+        
+        // Apply Axis Inversion
+        if (invertX) targetX = -targetX;
+        if (invertY) targetY = -targetY;
+      }
+    }
+
+    // Mathematical Smoothing
+    smoothedX = (smoothedX * (1.0 - SMOOTHING)) + (targetX * SMOOTHING);
+    smoothedY = (smoothedY * (1.0 - SMOOTHING)) + (targetY * SMOOTHING);
+
+    int moveX = round(smoothedX);
+    int moveY = round(smoothedY);
+
+    if (moveX != 0 || moveY != 0) bleMouse->move(moveX, moveY, 0);
+  }
+  
+  delay(10); 
+}
+
+// ==========================================
+// CLI & SYSTEM FUNCTIONS
+// ==========================================
+
+void calibrateGyro() {
+  Serial.println("Calibrating... KEEP SENSOR STILL for 2 seconds!");
+  long totalX = 0, totalZ = 0;
+  for (int i = 0; i < 200; i++) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x43); 
+    Wire.endTransmission(false);
+    Wire.requestFrom(MPU_ADDR, 6, 1); 
+    
+    totalX += (Wire.read() << 8 | Wire.read());
+    Wire.read(); Wire.read(); 
+    totalZ += (Wire.read() << 8 | Wire.read());
+    delay(10);
+  }
+  gyroX_offset = (totalX / 200.0) / 131.0;
+  gyroZ_offset = (totalZ / 200.0) / 131.0;
+  Serial.println("Calibration Complete.");
+}
+
+void saveSettings() {
+  preferences.begin("airmouse", false);
+  preferences.putFloat("sens", sensitivity);
+  preferences.putFloat("dead", deadzone);
+  preferences.putBool("invX", invertX);
+  preferences.putBool("invY", invertY);
+  preferences.putString("name", deviceName);
+  preferences.end();
+  Serial.println("Settings Saved to Memory.");
+}
+
+void loadSettings() {
+  preferences.begin("airmouse", true); // True = Read Only
+  sensitivity = preferences.getFloat("sens", 0.4);
+  deadzone = preferences.getFloat("dead", 1.5);
+  invertX = preferences.getBool("invX", false);
+  invertY = preferences.getBool("invY", false);
+  deviceName = preferences.getString("name", "ESP32 Gesture Mouse");
+  preferences.end();
+}
+
+void printStatus() {
+  Serial.println("\n--- CURRENT SETTINGS ---");
+  Serial.print("Name: "); Serial.println(deviceName);
+  Serial.print("Sensitivity: "); Serial.println(sensitivity);
+  Serial.print("Deadzone: "); Serial.println(deadzone);
+  Serial.print("Invert X: "); Serial.println(invertX ? "ON" : "OFF");
+  Serial.print("Invert Y: "); Serial.println(invertY ? "ON" : "OFF");
+  Serial.println("------------------------\n");
+}
+
+void printHelp() {
+  Serial.println("\n--- COMMAND LIST ---");
+  Serial.println("SENS:<float>    - Set sensitivity multiplier (e.g. SENS:0.8)");
+  Serial.println("DEADZONE:<float>- Set dead zone in deg/s (e.g. DEADZONE:2.0)");
+  Serial.println("NAME:<text>     - Set BLE device name (Requires restart)");
+  Serial.println("INVERTX         - Toggle X axis inversion");
+  Serial.println("INVERTY         - Toggle Y axis inversion");
+  Serial.println("CALIBRATE       - Re-calibrate gyro zero-offsets");
+  Serial.println("STATUS          - Print current settings");
+  Serial.println("SAVE            - Save settings to memory");
+  Serial.println("LOAD            - Load settings from memory");
+  Serial.println("RAW             - Toggle raw gyro printing to Serial");
+  Serial.println("HELP            - Show this menu");
+  Serial.println("--------------------\n");
+}
+
+void handleSerialCommands() {
+  if (Serial.available() > 0) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    String cmdUpper = cmd;
+    cmdUpper.toUpperCase();
+
+    if (cmdUpper.startsWith("SENS:")) {
+      sensitivity = cmd.substring(5).toFloat();
+      Serial.print("Sensitivity set to: "); Serial.println(sensitivity);
+    }
+    else if (cmdUpper.startsWith("DEADZONE:")) {
+      deadzone = cmd.substring(9).toFloat();
+      Serial.print("Deadzone set to: "); Serial.println(deadzone);
+    }
+    else if (cmdUpper.startsWith("NAME:")) {
+      deviceName = cmd.substring(5);
+      Serial.print("Name set to: "); Serial.println(deviceName);
+      Serial.println("Type SAVE and press the EN/RST button on your board to apply.");
+    }
+    else if (cmdUpper == "INVERTX") {
+      invertX = !invertX;
+      Serial.print("Invert X is now: "); Serial.println(invertX ? "ON" : "OFF");
+    }
+    else if (cmdUpper == "INVERTY") {
+      invertY = !invertY;
+      Serial.print("Invert Y is now: "); Serial.println(invertY ? "ON" : "OFF");
+    }
+    else if (cmdUpper == "CALIBRATE") calibrateGyro();
+    else if (cmdUpper == "STATUS") printStatus();
+    else if (cmdUpper == "SAVE") saveSettings();
+    else if (cmdUpper == "LOAD") { loadSettings(); Serial.println("Settings Loaded."); }
+    else if (cmdUpper == "RAW") { printRaw = !printRaw; Serial.println(printRaw ? "RAW ON" : "RAW OFF"); }
+    else if (cmdUpper == "HELP") printHelp();
+    else { Serial.println("Unknown command. Type HELP."); }
+  }
+}
